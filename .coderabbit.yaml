@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: ja-JP
+early_access: false
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+  path_instructions:
+    - path: "scripts/**/*.py"
+      instructions: |
+        ADBコマンド組み立て・ファイルロック・原子的状態保存・UI自動化のリトライ/エラーハンドリング、およびハードコードされた個人情報・シリアル・コードが残っていないかを厳格にレビューしてください。
+    - path: "dashboard/**/*"
+      instructions: |
+        FastAPI入力バリデーション、ファイルロック整合性、UIでの機密コードマスク表示、XSS防止を重点的にレビューしてください。
+    - path: "**/*"
+      instructions: |
+        実メールアドレス、実デバイスシリアル、実プロモコード、実ドメイン、OAuthトークン、SSHホスト名、個人環境の絶対パスが含まれていないか厳格にチェックしてください。
+chat:
+  auto_reply: true
