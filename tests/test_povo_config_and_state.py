@@ -1,8 +1,8 @@
 """hermes-plugin-povo-promo の環境変数・状態管理・エラー分類・安全性ロジックの単体テスト。"""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import importlib
-import json
 import os
 from pathlib import Path
 import sys
@@ -65,7 +65,6 @@ class PovoConfigAndStateTests(unittest.TestCase):
 
     def test_point_in_bounds_blocks_entire_button_area(self) -> None:
         wide_button = "[100,1000][700,1150]"
-        # 中心 (400, 1075) から 250px 離れた端のタップも確実に拒否されること
         self.assertTrue(povo.C2Adb.point_in_bounds(150, 1075, wide_button))
         self.assertTrue(povo.C2Adb.point_in_bounds(690, 1140, wide_button))
         self.assertFalse(povo.C2Adb.point_in_bounds(150, 500, wide_button))
@@ -85,18 +84,54 @@ class PovoConfigAndStateTests(unittest.TestCase):
                 }
             )
             povo.save_state(state_file, state)
-            loaded = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(loaded["codes"][0]["code"], "EXAMPLECODE1234")
-            self.assertEqual(povo.mask_code("EXAMPLECODE1234"), "EXAMP***234")
+            # load_state() 経由で往復復元を検証する
+            reloaded = povo.load_state(state_file)
+            self.assertEqual(len(reloaded["codes"]), 1)
+            self.assertEqual(reloaded["codes"][0]["code"], "EXAMPLECODE1234")
+            self.assertEqual(reloaded["codes"][0]["status"], "pending")
 
-    def test_error_code_classification(self) -> None:
-        used_res = povo.classify_povo_promo_result("コードが正しくありません（6007）")
+            # 8文字コードでも先頭・末尾を全文露出しないこと
+            self.assertEqual(povo.mask_code("1234567"), "***")
+            self.assertEqual(povo.mask_code("ABCD1234"), "AB***34")
+            self.assertEqual(povo.mask_code("EXAMPLECODE1234"), "EXAM***234")
+
+    def test_error_code_classification_prioritizes_6007_and_rejects_reset_only_applied(self) -> None:
+        # 背景に「利用中」の文字があっても 6007 が優先されること
+        used_res = povo.classify_povo_promo_result("現在利用中の回線です\nコードが正しくありません（6007）")
         self.assertEqual(used_res["category"], "used_or_invalid")
         self.assertEqual(used_res["error_code"], "6007")
 
         overlap_res = povo.classify_povo_promo_result("現在ご利用中のため終了した後にご利用ください")
         self.assertEqual(overlap_res["category"], "active_overlap")
         self.assertEqual(overlap_res["error_code"], "ACTIVE_OVERLAP")
+
+        # 入力欄が空に戻っただけでは applied にしない（unknown -> in_flight 保持）
+        fake_nodes = [
+            {"pkg": povo.POVO_PKG, "id": "com.kddi.kdla.jp:id/promo_code_input_text", "text": "", "enabled": True},
+        ]
+        ambiguous = povo.classify_povo_promo_result("プロモコード入力", after_nodes=fake_nodes, submitted_code="EXAMPLECODE1")
+        self.assertEqual(ambiguous["category"], "unknown")
+
+    def test_30d_kind_inference_and_schedule(self) -> None:
+        self.assertEqual(povo.infer_code_kind("PUL30DABCDE12"), "30d")
+        base = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone(timedelta(hours=9)))
+        due = povo.compute_next_apply_after_success(base, "30d", post_expiry_seconds=1)
+        self.assertEqual(due, datetime(2026, 12, 31, 10, 0, 1, tzinfo=timezone(timedelta(hours=9))))
+
+    def test_reconcile_does_not_overwrite_next_apply_from_older_notice(self) -> None:
+        jst = timezone(timedelta(hours=9))
+        now = datetime(2026, 12, 7, 10, 0, 0, tzinfo=jst)
+        state = povo.load_state(Path("/tmp/nonexistent-povo-test.json"))
+        state["active_data_ends_at"] = datetime(2026, 12, 7, 18, 0, 0, tzinfo=jst).isoformat()
+        state["next_apply_at"] = datetime(2026, 12, 7, 18, 0, 1, tzinfo=jst).isoformat()
+        older_notice = datetime(2026, 12, 7, 12, 0, 0, tzinfo=jst)
+        povo.reconcile_gmail_findings_into_state(
+            state,
+            extracted_entries=[],
+            active_ends_at=older_notice,
+            now=now,
+        )
+        self.assertEqual(state["next_apply_at"], datetime(2026, 12, 7, 18, 0, 1, tzinfo=jst).isoformat())
 
     def test_cron_tick_runs_initial_sync_when_next_apply_is_none(self) -> None:
         class _DummyAdb:

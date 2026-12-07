@@ -14,8 +14,10 @@
   const API_BASE = "/api/plugins/povo-promo";
 
   function maskCode(code) {
-    const s = String(code || "");
-    return s.length <= 7 ? "***" : s.slice(0, 5) + "***" + s.slice(-3);
+    const s = String(code || "").trim();
+    if (s.length <= 7) return "***";
+    if (s.length <= 10) return s.slice(0, 2) + "***" + s.slice(-2);
+    return s.slice(0, 4) + "***" + s.slice(-3);
   }
 
   function fmtDate(iso) {

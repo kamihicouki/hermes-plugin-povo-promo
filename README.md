@@ -49,7 +49,7 @@ hermes-plugin-povo-promo/
 | `POVO_ADB_PORTS` | `worker-c2` モードで探索するローカルポート一覧 | `15401,15402,15403,15404,15405` |
 | `POVO_PROMO_STATE_FILE` | 状態 JSON ファイルの保存先 | `~/.hermes/state/povo-promo/state.json` |
 | `POVO_PROMO_LOCK_FILE` | 排他ロックファイルの保存先 | `~/.hermes/state/povo-promo/povo.lock` |
-| `POVO_GOOGLE_TOKEN_FILE` | Google OAuth トークン JSON のパス（任意） | `~/.hermes/google_token.json` |
+| `HERMES_HOME` | Hermes ホームディレクトリ（`google_token.json` 等を参照） | `~/.hermes` |
 
 2. **Hermes プラグインとして配置**: リポジトリを `~/.hermes/plugins/povo-promo` へ配置し、Hermes 設定または環境変数で `account_email` 等を設定します。
 3. **テスト実行**:

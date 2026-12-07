@@ -24,6 +24,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Iterator
 import xml.etree.ElementTree as ET
@@ -55,9 +56,7 @@ LAUNCHD_LABEL = "dev.povo.c2-promo-daemon"
 LAUNCHD_PLIST_PATH = USER_HOME / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 GWS_PYTHON = HERMES_HOME / "google-workspace-venv" / "bin" / "python"
 GWS_API_SCRIPT = HERMES_HOME / "skills" / "productivity" / "google-workspace" / "scripts" / "google_api.py"
-GWS_TOKEN_FILE = Path(
-    os.environ.get("POVO_GOOGLE_TOKEN_FILE", str(HERMES_HOME / "google_token.json"))
-).expanduser()
+GWS_TOKEN_FILE = HERMES_HOME / "google_token.json"
 
 PROMO_CODE_FORMAT_RE = re.compile(r"^[A-Z0-9-]{8,24}$")
 NUMBERED_CODE_RE = re.compile(r"(\d+)\s*個目[\s|：:\n\r]*([A-Z0-9-]{8,24})\b")
@@ -84,7 +83,9 @@ def mask_code(code: str) -> str:
     cleaned = code.strip()
     if len(cleaned) <= 7:
         return "***"
-    return f"{cleaned[:5]}***{cleaned[-3:]}"
+    if len(cleaned) <= 10:
+        return f"{cleaned[:2]}***{cleaned[-2:]}"
+    return f"{cleaned[:4]}***{cleaned[-3:]}"
 
 
 def validate_expires_on(raw: str | None) -> str | None:
@@ -126,21 +127,23 @@ def _read_hermes_plugin_config() -> dict[str, Any]:
     try:
         import yaml  # type: ignore[import-untyped]
 
-        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-        if not isinstance(loaded, dict):
-            return {}
-        plugins = loaded.get("plugins") or {}
-        if not isinstance(plugins, dict):
-            return {}
-        entries = plugins.get("entries") if isinstance(plugins.get("entries"), dict) else {}
-        if isinstance(entries.get("povo-promo"), dict):
-            sub = entries["povo-promo"].get("config") or entries["povo-promo"]
-            return sub if isinstance(sub, dict) else {}
-        if isinstance(plugins.get("povo-promo"), dict):
-            sub = plugins["povo-promo"].get("config") or plugins["povo-promo"]
-            return sub if isinstance(sub, dict) else {}
-    except Exception:
+        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise PovoAutomationError(f"failed_reading_hermes_config:{cfg_path}:{exc}") from exc
+    if loaded is None:
         return {}
+    if not isinstance(loaded, dict):
+        raise PovoAutomationError(f"invalid_hermes_config_root:{cfg_path}")
+    plugins = loaded.get("plugins") or {}
+    if not isinstance(plugins, dict):
+        return {}
+    entries = plugins.get("entries") if isinstance(plugins.get("entries"), dict) else {}
+    if isinstance(entries.get("povo-promo"), dict):
+        sub = entries["povo-promo"].get("config") or entries["povo-promo"]
+        return sub if isinstance(sub, dict) else {}
+    if isinstance(plugins.get("povo-promo"), dict):
+        sub = plugins["povo-promo"].get("config") or plugins["povo-promo"]
+        return sub if isinstance(sub, dict) else {}
     return {}
 
 
@@ -274,6 +277,9 @@ def classify_povo_promo_result(
     if any(k in compact for k in ("プロモコードが適用されました", "適用が完了しました", "適用されました")):
         return _ret("applied", None)
 
+    if err_code == "6007" or any(k in compact for k in ("6007", "使用済み", "利用済み", "ご入力内容を確認の上", "利用できません", "正しくありません", "無効")):
+        return _ret("used_or_invalid", err_code or "6007")
+
     overlap_keywords = (
         "適用中",
         "利用中",
@@ -312,32 +318,10 @@ def classify_povo_promo_result(
     if any(k in compact for k in ("メンテナンス", "通信エラー", "ネットワーク", "しばらくしてから", "アクセスが集中")):
         return _ret("temporary_error", err_code or "TEMPORARY")
 
-    if err_code == "6007" or any(k in compact for k in ("6007", "使用済み", "利用済み", "ご入力内容を確認の上", "利用できません", "正しくありません", "無効")):
-        return _ret("used_or_invalid", err_code or "6007")
-
     if any(k in compact for k in ("完了", "データボーナス")) and "エラー" not in compact:
         return _ret("applied", None)
 
-    # povo2.0 returns cleanly to the promo code input screen with a cleared EditText on success.
-    if after_nodes is not None and err_code is None and "エラー" not in compact and "失敗" not in compact:
-        inp = find_node(after_nodes, pkg=POVO_PKG, rid="com.kddi.kdla.jp:id/promo_code_input_text")
-        val_btn = find_node(after_nodes, pkg=POVO_PKG, rid="com.kddi.kdla.jp:id/validate_button")
-        if inp is not None:
-            inp_val = (inp.get("text") or "").strip()
-            cleared = inp_val in ("", "コードの入力はこちら", "プロモコードを入力") or (
-                submitted_code is not None and inp_val.upper() != submitted_code.strip().upper()
-            )
-            btn_reset = val_btn is None or (not val_btn.get("enabled", True))
-            if cleared and btn_reset:
-                return {
-                    "category": "applied",
-                    "error_code": None,
-                    "error_label": "適用成功（入力画面リセット確認）",
-                    "error_meaning": "エラー表示なしでプロモコード入力画面へ戻り、入力欄が初期状態にリセットされました。",
-                    "recommended_action": "applied として記録し、次回適用時刻を更新",
-                    "message": compact[:240],
-                }
-
+    # 入力欄のリセットだけでは適用成功とみなさない（誤爆によるキュー喪失防止のため unknown -> in_flight 保持）
     return _ret("unknown", err_code)
 
 
@@ -405,21 +389,24 @@ def append_event(state: dict[str, Any], event_type: str, detail: dict[str, Any])
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".tmp")
     payload = json.dumps(state, ensure_ascii=False, indent=2)
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
     try:
+        os.chmod(tmp_path, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
-    os.replace(tmp_path, path)
-    os.chmod(path, 0o600)
 
 
 def infer_code_kind(code: str, context_text: str = "") -> str:
     upper = code.upper()
+    if "30D" in upper or "30日間" in context_text:
+        return "30d"
     if "7D" in upper or "7日間" in context_text:
         return "7d"
     if "24H" in upper or "24時間" in context_text:
@@ -445,6 +432,8 @@ def compute_next_apply_after_success(
     offset = timedelta(seconds=max(1, int(post_expiry_seconds)))
     if override_interval_hours is not None:
         return completed_jst + timedelta(hours=override_interval_hours)
+    if kind == "30d":
+        return completed_jst + timedelta(days=30) + offset
     if kind == "7d":
         return completed_jst + timedelta(days=7) + offset
     if kind == "3d":
@@ -588,14 +577,14 @@ def reconcile_gmail_findings_into_state(
         )
         if existing_end_dt is None or ends_jst >= existing_end_dt:
             state["active_data_ends_at"] = ends_jst.isoformat()
-        last_applied_raw = state.get("last_applied_at")
-        last_applied_dt = (
-            datetime.fromisoformat(last_applied_raw).astimezone(JST)
-            if isinstance(last_applied_raw, str) and last_applied_raw
-            else None
-        )
-        if last_applied_dt is None or last_applied_dt < (ends_jst - timedelta(hours=6)):
-            state["next_apply_at"] = (ends_jst + timedelta(seconds=max(1, eff_offset))).isoformat()
+            last_applied_raw = state.get("last_applied_at")
+            last_applied_dt = (
+                datetime.fromisoformat(last_applied_raw).astimezone(JST)
+                if isinstance(last_applied_raw, str) and last_applied_raw
+                else None
+            )
+            if last_applied_dt is None or last_applied_dt < (ends_jst - timedelta(hours=6)):
+                state["next_apply_at"] = (ends_jst + timedelta(seconds=max(1, eff_offset))).isoformat()
 
     state["last_sync_at"] = now.astimezone(JST).isoformat()
     summary = {
@@ -1153,25 +1142,33 @@ def inspect_c2_gmail_and_sync_state(
         extracted_entries: list[dict[str, Any]] = []
         matched_headers: list[str] = []
         for q in ("from:povo.jp PUL", "from:povo.jp UL24H", "from:povo.jp reward"):
-            s_nodes = gmail_execute_search(adb, q)
-            rows = [
-                n for n in s_nodes
-                if n["pkg"] == GMAIL_PKG and n["cls"] == "FrameLayout" and n["click"] and n["text"]
-                and any(k in n["text"] for k in ("回分のご案内", "プリペイドコード", "プロモコード", "トレードコード", "お届けします"))
-                and "有効期限となります" not in n["text"]
-                and "ご請求" not in n["text"]
-                and "お支払いが完了" not in n["text"]
-                and "認証コード" not in n["text"]
-            ]
-            for row in rows[:3]:
-                header = row["text"][:160]
-                if header in matched_headers:
-                    continue
-                matched_headers.append(header)
-                adb.tap_node(row, sleep_s=3.2)
+            opened_in_query = 0
+            while opened_in_query < 3:
+                s_nodes = gmail_execute_search(adb, q)
+                rows = [
+                    n for n in s_nodes
+                    if n["pkg"] == GMAIL_PKG and n["cls"] == "FrameLayout" and n["click"] and n["text"]
+                    and any(k in n["text"] for k in ("回分のご案内", "プリペイドコード", "プロモコード", "トレードコード", "お届けします"))
+                    and "有効期限となります" not in n["text"]
+                    and "ご請求" not in n["text"]
+                    and "お支払いが完了" not in n["text"]
+                    and "認証コード" not in n["text"]
+                ]
+                next_row = next((r for r in rows if r["text"][:160] not in matched_headers), None)
+                if next_row is None:
+                    break
+                header = next_row["text"][:160]
+                adb.tap_node(next_row, sleep_s=3.2)
                 pane_lines = read_gmail_open_message_pane(adb, scroll_pages=5)
-                parsed_pack = parse_code_pack_text("\n".join(pane_lines), pack_label=header)
-                extracted_entries.extend(parsed_pack["entries"])
+                if pane_lines:
+                    matched_headers.append(header)
+                    parsed_pack = parse_code_pack_text("\n".join(pane_lines), pack_label=header)
+                    extracted_entries.extend(parsed_pack["entries"])
+                else:
+                    matched_headers.append(header)
+                opened_in_query += 1
+                adb.sh("input keyevent KEYCODE_BACK")
+                time.sleep(1.0)
 
         state = load_state(state_path)
         sync_summary = reconcile_gmail_findings_into_state(
@@ -1780,8 +1777,7 @@ def apply_next_unused_code(
                 target["last_error_code"] = verdict["error_code"]
                 target["last_error_message"] = verdict["message"]
                 state["in_flight"] = None
-                if not force_now:
-                    state["next_apply_at"] = retry_at.isoformat()
+                state["next_apply_at"] = retry_at.isoformat()
                 res_status = "rate_limited_retry_scheduled" if cat == "rate_limited" else "temporary_error_retry_scheduled"
                 res = {
                     "status": res_status,
@@ -1853,9 +1849,10 @@ def run_daemon(
                     elapsed_h = (now - datetime.fromisoformat(last_sync_raw).astimezone(JST)).total_seconds() / 3600.0
                     need_sync = elapsed_h >= sync_interval_hours
 
+                pending_cnt = sum(1 for c in state["codes"] if c.get("status") == "pending")
                 next_raw = state.get("next_apply_at")
                 in_prewarm = False
-                if isinstance(next_raw, str) and next_raw:
+                if pending_cnt > 0 and isinstance(next_raw, str) and next_raw.strip():
                     rem = (datetime.fromisoformat(next_raw).astimezone(JST) - now).total_seconds()
                     in_prewarm = rem <= prewarm_s
 
@@ -1864,9 +1861,8 @@ def run_daemon(
                     sync_res = inspect_c2_gmail_and_sync_state(adb, state_path)
                     print(json.dumps({"event": "gmail_synced", "at": now.isoformat(), **sync_res}, ensure_ascii=False), flush=True)
                     state = load_state(state_path)
-
-                pending_cnt = sum(1 for c in state["codes"] if c.get("status") == "pending")
-                next_raw = state.get("next_apply_at")
+                    pending_cnt = sum(1 for c in state["codes"] if c.get("status") == "pending")
+                    next_raw = state.get("next_apply_at")
                 should_stage = pending_cnt > 0 and (
                     not next_raw
                     or (datetime.fromisoformat(next_raw).astimezone(JST) - now).total_seconds() <= prewarm_s
@@ -1891,21 +1887,40 @@ def run_daemon(
         time.sleep(max(10, poll_seconds))
 
 
-def install_macos_launchd(script_path: Path, state_path: Path, email_addr: str) -> dict[str, str]:
+def install_macos_launchd(
+    script_path: Path,
+    state_path: Path,
+    email_addr: str,
+    *,
+    lock_path: Path | None = None,
+    adb_port: int = 5038,
+    endpoint: str | None = None,
+    worker_c2: bool = False,
+) -> dict[str, str]:
     log_dir = BASE_DIR / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     LAUNCHD_PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    prog_args = [
+        sys.executable,
+        str(script_path.resolve()),
+        "--state-file",
+        str(state_path.expanduser().resolve()),
+    ]
+    if lock_path is not None:
+        prog_args.extend(["--lock-file", str(lock_path.expanduser().resolve())])
+    if email_addr:
+        prog_args.extend(["--email", email_addr])
+    if worker_c2:
+        prog_args.append("--worker-c2")
+    elif adb_port != 5038:
+        prog_args.extend(["--adb-port", str(adb_port)])
+    if endpoint:
+        prog_args.extend(["--endpoint", endpoint])
+    prog_args.append("daemon")
+
     plist_obj = {
         "Label": LAUNCHD_LABEL,
-        "ProgramArguments": [
-            sys.executable,
-            str(script_path.resolve()),
-            "--state-file",
-            str(state_path.expanduser().resolve()),
-            "--email",
-            email_addr,
-            "daemon",
-        ],
+        "ProgramArguments": prog_args,
         "WorkingDirectory": str(script_path.resolve().parent),
         "RunAtLoad": True,
         "KeepAlive": True,
@@ -2182,9 +2197,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--adb-port", type=int, default=5038)
     ap.add_argument("--endpoint", default=None)
     ap.add_argument("--worker-c2", action="store_true")
-    ap.add_argument("--email", default=DEFAULT_EMAIL)
-    ap.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE)
-    ap.add_argument("--lock-file", type=Path, default=DEFAULT_LOCK_FILE)
+    ap.add_argument("--email", default=None)
+    ap.add_argument("--state-file", type=Path, default=None)
+    ap.add_argument("--lock-file", type=Path, default=None)
     ap.add_argument("--post-expiry-seconds", type=int, default=None)
     ap.add_argument("--prewarm-seconds", type=int, default=None)
     ap.add_argument("--interval-hours", type=float, default=None)
@@ -2213,15 +2228,26 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = ap.parse_args(argv)
-    state_path = args.state_file.expanduser()
-    lock_path = args.lock_file.expanduser()
+    state_path, lock_path, account_email = resolve_runtime_paths(
+        state_file=args.state_file,
+        lock_file=args.lock_file,
+        account_email=args.email,
+    )
 
     if args.command == "status":
         print(json.dumps(build_status_summary(state_path), ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "install-launchd":
-        res = install_macos_launchd(Path(__file__), state_path, args.email)
+        res = install_macos_launchd(
+            Path(__file__),
+            state_path,
+            account_email,
+            lock_path=lock_path,
+            adb_port=args.adb_port,
+            endpoint=args.endpoint,
+            worker_c2=args.worker_c2,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
@@ -2232,7 +2258,7 @@ def main(argv: list[str] | None = None) -> int:
             adb,
             state_path,
             lock_path,
-            account_email=args.email,
+            account_email=account_email,
             poll_seconds=args.poll_seconds,
             sync_interval_hours=args.sync_interval_hours,
             maximize_24h_window=not args.no_maximize_24h,
@@ -2249,7 +2275,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "auto-login":
             was_awake = adb.wake_and_unlock()
             try:
-                res = ensure_povo_logged_in(adb, account_email=args.email)
+                res = ensure_povo_logged_in(adb, account_email=account_email)
             finally:
                 adb.restore_sleep(was_awake)
             print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2259,7 +2285,7 @@ def main(argv: list[str] | None = None) -> int:
             sync_res = inspect_c2_gmail_and_sync_state(adb, state_path, post_expiry_seconds=args.post_expiry_seconds)
             was_awake = adb.wake_and_unlock()
             try:
-                login_res = ensure_povo_logged_in(adb, account_email=args.email)
+                login_res = ensure_povo_logged_in(adb, account_email=account_email)
             finally:
                 adb.restore_sleep(was_awake)
             print(
@@ -2272,7 +2298,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "verify-dual-path":
-            res = verify_dual_login_paths(adb, state_path, account_email=args.email)
+            res = verify_dual_login_paths(adb, state_path, account_email=account_email)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
@@ -2281,7 +2307,7 @@ def main(argv: list[str] | None = None) -> int:
                 adb,
                 state_path,
                 expires_on=args.expires_on,
-                account_email=args.email,
+                account_email=account_email,
                 pace_seconds=args.pace_seconds,
                 cooldown_seconds=args.cooldown_seconds,
                 max_cooldown_rounds=args.max_cooldown_rounds,
@@ -2293,7 +2319,7 @@ def main(argv: list[str] | None = None) -> int:
             res = apply_next_unused_code(
                 adb,
                 state_path,
-                account_email=args.email,
+                account_email=account_email,
                 dry_run=args.dry_run,
                 force_now=args.force_now,
                 post_expiry_seconds=args.post_expiry_seconds,

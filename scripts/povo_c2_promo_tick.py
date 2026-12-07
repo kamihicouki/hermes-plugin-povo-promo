@@ -42,7 +42,7 @@ def run_tick(
         # 予定未設定 (rem is None) またはキュー空のときは事前準備ウィンドウとみなさず、初回同期を許可する
         in_prewarm = pending_cnt > 0 and rem is not None and rem <= prewarm_s
 
-        # Periodic Gmail sync (every 6h, only outside prewarm window; uses Hermes GWS API if authenticated)
+        # Periodic Gmail sync (every 6h, only outside prewarm window; prefers GWS API and falls back to device Gmail)
         last_sync_raw = state.get("last_sync_at")
         need_sync = True
         if isinstance(last_sync_raw, str) and last_sync_raw.strip():
@@ -51,17 +51,25 @@ def run_tick(
 
         adb = adb_factory() if adb_factory is not None else povo.C2Adb(worker_c2=True)
         if need_sync and not in_prewarm:
-            gws_res = povo.gws_sync_state_from_gmail(resolved_state)
-            if gws_res is not None:
-                state = povo.load_state(resolved_state)
-                pending_cnt = sum(1 for c in state.get("codes", []) if c.get("status") == "pending")
-                next_raw = state.get("next_apply_at")
-                rem = (
-                    (datetime.fromisoformat(next_raw).astimezone(povo.JST) - current_now).total_seconds()
-                    if isinstance(next_raw, str) and next_raw.strip()
-                    else None
-                )
-                in_prewarm = pending_cnt > 0 and rem is not None and rem <= prewarm_s
+            sync_res = povo.gws_sync_state_from_gmail(resolved_state)
+            if sync_res is None:
+                try:
+                    adb.connect()
+                    sync_res = povo.inspect_c2_gmail_and_sync_state(adb, resolved_state)
+                except Exception as exc:
+                    return 1, {
+                        "at": current_now.isoformat(),
+                        "error": f"gmail_sync_failed:{exc.__class__.__name__}:{exc}",
+                    }
+            state = povo.load_state(resolved_state)
+            pending_cnt = sum(1 for c in state.get("codes", []) if c.get("status") == "pending")
+            next_raw = state.get("next_apply_at")
+            rem = (
+                (datetime.fromisoformat(next_raw).astimezone(povo.JST) - current_now).total_seconds()
+                if isinstance(next_raw, str) and next_raw.strip()
+                else None
+            )
+            in_prewarm = pending_cnt > 0 and rem is not None and rem <= prewarm_s
 
         # キューに未使用コードがあり、予定時刻が未設定または事前準備ウィンドウ内の場合のみ適用を試行する
         should_apply = pending_cnt > 0 and (rem is None or in_prewarm)
@@ -69,7 +77,7 @@ def run_tick(
             return 0, None
 
         adb.connect()
-        eff_email = str(state.get("account_email") or resolved_email).strip()
+        eff_email = (resolved_email or str(state.get("account_email") or "")).strip()
         res = povo.apply_next_unused_code(
             adb,
             resolved_state,

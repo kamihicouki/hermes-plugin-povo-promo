@@ -152,7 +152,8 @@ let ERROR_CATALOG = {};
 
 function mask(c) {
   if (!c || c.length <= 7) return "***";
-  return c.slice(0, 5) + "***" + c.slice(-3);
+  if (c.length <= 10) return c.slice(0, 2) + "***" + c.slice(-2);
+  return c.slice(0, 4) + "***" + c.slice(-3);
 }
 
 async function fetchState() {
@@ -186,6 +187,7 @@ function render() {
 
   const tbody = document.getElementById("codeRows");
   tbody.innerHTML = "";
+  const allowedStatuses = new Set(["pending", "applied", "used_or_rejected", "expired"]);
   codes.forEach((c, idx) => {
     const tr = document.createElement("tr");
     const meta = c.last_error_code ? ERROR_CATALOG[String(c.last_error_code).toUpperCase()] : null;
@@ -193,30 +195,72 @@ function render() {
       ? `${c.last_error_code}${meta ? ' (' + meta.label + ')' : ''}`
       : "";
     const errFull = [errSummary, c.last_error_message].filter(Boolean).join(" — ");
-    tr.innerHTML = `
-      <td class="mono">${c.sequence_in_email ?? (idx + 1)}</td>
-      <td class="mono">${reveal ? c.code : mask(c.code)}</td>
-      <td class="mono">${c.kind || "-"}</td>
-      <td class="mono">${c.expires_on || "-"}</td>
-      <td><span class="badge st-${c.status}">${c.status}</span></td>
-      <td style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${errFull.replace(/"/g, '&quot;')}">${errFull || (c.applied_at || "-")}</td>
-      <td class="row-actions">
-        <button onclick="setStatus('${c.code}','pending')">未使用へ</button>
-        <button onclick="setStatus('${c.code}','used_or_rejected')">使用済へ</button>
-        <button class="danger" onclick="deleteCode('${c.code}')">削除</button>
-      </td>`;
+
+    const tdSeq = document.createElement("td");
+    tdSeq.className = "mono";
+    tdSeq.textContent = String(c.sequence_in_email ?? (idx + 1));
+
+    const tdCode = document.createElement("td");
+    tdCode.className = "mono";
+    tdCode.textContent = reveal ? String(c.code || "") : mask(String(c.code || ""));
+
+    const tdKind = document.createElement("td");
+    tdKind.className = "mono";
+    tdKind.textContent = String(c.kind || "-");
+
+    const tdExp = document.createElement("td");
+    tdExp.className = "mono";
+    tdExp.textContent = String(c.expires_on || "-");
+
+    const tdStatus = document.createElement("td");
+    const badge = document.createElement("span");
+    const st = allowedStatuses.has(c.status) ? c.status : "used_or_rejected";
+    badge.className = `badge st-${st}`;
+    badge.textContent = String(c.status || "-");
+    tdStatus.appendChild(badge);
+
+    const tdErr = document.createElement("td");
+    tdErr.style.cssText = "max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+    const errDisplay = errFull || (c.applied_at || "-");
+    tdErr.title = String(errDisplay);
+    tdErr.textContent = String(errDisplay);
+
+    const tdActions = document.createElement("td");
+    tdActions.className = "row-actions";
+    const btnPending = document.createElement("button");
+    btnPending.textContent = "未使用へ";
+    btnPending.addEventListener("click", () => setStatus(String(c.code || ""), "pending"));
+    const btnUsed = document.createElement("button");
+    btnUsed.textContent = "使用済へ";
+    btnUsed.addEventListener("click", () => setStatus(String(c.code || ""), "used_or_rejected"));
+    const btnDel = document.createElement("button");
+    btnDel.className = "danger";
+    btnDel.textContent = "削除";
+    btnDel.addEventListener("click", () => deleteCode(String(c.code || "")));
+    tdActions.append(btnPending, btnUsed, btnDel);
+
+    tr.append(tdSeq, tdCode, tdKind, tdExp, tdStatus, tdErr, tdActions);
     tbody.appendChild(tr);
   });
   const catBody = document.getElementById("errorCatalogRows");
   if (catBody) {
-    catBody.innerHTML = Object.entries(ERROR_CATALOG).map(([k, v]) => `
-      <tr>
-        <td class="mono"><strong>${k}</strong></td>
-        <td>${v.label || "-"}</td>
-        <td>${v.meaning || "-"}</td>
-        <td>${v.action || "-"}</td>
-      </tr>
-    `).join("");
+    catBody.innerHTML = "";
+    Object.entries(ERROR_CATALOG).forEach(([k, v]) => {
+      const tr = document.createElement("tr");
+      const tdCode = document.createElement("td");
+      tdCode.className = "mono";
+      const strong = document.createElement("strong");
+      strong.textContent = String(k);
+      tdCode.appendChild(strong);
+      const tdLabel = document.createElement("td");
+      tdLabel.textContent = String(v.label || "-");
+      const tdMeaning = document.createElement("td");
+      tdMeaning.textContent = String(v.meaning || "-");
+      const tdAction = document.createElement("td");
+      tdAction.textContent = String(v.action || "-");
+      tr.append(tdCode, tdLabel, tdMeaning, tdAction);
+      catBody.appendChild(tr);
+    });
   }
   document.getElementById("eventsBox").textContent = JSON.stringify(STATE.events || [], null, 2);
   updateCountdown();
@@ -339,9 +383,33 @@ class BoardHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
 
+    def _verify_post_security(self) -> bool:
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json({"error": "unsupported_media_type"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            return False
+        host = (self.headers.get("Host") or "").strip().lower()
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            if not host or urlparse(origin).netloc.lower() != host:
+                self._send_json({"error": "cross_origin_forbidden"}, HTTPStatus.FORBIDDEN)
+                return False
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer:
+            if not host or urlparse(referer).netloc.lower() != host:
+                self._send_json({"error": "cross_origin_forbidden"}, HTTPStatus.FORBIDDEN)
+                return False
+        return True
+
     def do_POST(self) -> None:
+        if not self._verify_post_security():
+            return
         parsed = urlparse(self.path)
-        body = self._read_json()
+        try:
+            body = self._read_json()
+        except Exception:
+            self._send_json({"error": "invalid_json"}, HTTPStatus.BAD_REQUEST)
+            return
 
         if parsed.path == "/api/job":
             name = str(body.get("name", ""))
