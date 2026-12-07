@@ -105,6 +105,18 @@ class PovoConfigAndStateTests(unittest.TestCase):
         self.assertEqual(overlap_res["category"], "active_overlap")
         self.assertEqual(overlap_res["error_code"], "ACTIVE_OVERLAP")
 
+        # 6008 と「利用できません」が混在するエラーでも 6008 の重複扱いを維持すること
+        overlap_with_generic = povo.classify_povo_promo_result(
+            "現在別のデータ使い放題を利用中のため、6008: このプロモコードは現在利用できません"
+        )
+        self.assertEqual(overlap_with_generic["category"], "active_overlap")
+        self.assertEqual(overlap_with_generic["error_code"], "6008")
+
+        # 汎用的な無効文言のみの場合は used_or_invalid に分類されること
+        generic_invalid = povo.classify_povo_promo_result("入力されたプロモコードは利用できません")
+        self.assertEqual(generic_invalid["category"], "used_or_invalid")
+        self.assertEqual(generic_invalid["error_code"], "6007")
+
         # 入力欄が空に戻っただけでは applied にしない（unknown -> in_flight 保持）
         fake_nodes = [
             {"pkg": povo.POVO_PKG, "id": "com.kddi.kdla.jp:id/promo_code_input_text", "text": "", "enabled": True},
@@ -113,10 +125,45 @@ class PovoConfigAndStateTests(unittest.TestCase):
         self.assertEqual(ambiguous["category"], "unknown")
 
     def test_30d_kind_inference_and_schedule(self) -> None:
+        self.assertEqual(povo.infer_code_kind("PUL24H30DABCDE", "30日間キャンペーン案内"), "24h")
         self.assertEqual(povo.infer_code_kind("PUL30DABCDE12"), "30d")
+        self.assertEqual(povo.infer_code_kind("CUSTOMCODE99", "データ使い放題（30日間）"), "30d")
         base = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone(timedelta(hours=9)))
         due = povo.compute_next_apply_after_success(base, "30d", post_expiry_seconds=1)
         self.assertEqual(due, datetime(2026, 12, 31, 10, 0, 1, tzinfo=timezone(timedelta(hours=9))))
+
+    def test_dashboard_job_thread_resets_running_on_config_error(self) -> None:
+        import importlib.util
+        import types
+
+        class _DummyRouter:
+            def _decorator(self, *args: object, **kwargs: object) -> object:
+                return lambda fn: fn
+
+            get = post = delete = put = patch = _decorator
+
+        fake_fastapi = types.ModuleType("fastapi")
+        fake_fastapi.APIRouter = _DummyRouter
+        fake_fastapi.HTTPException = Exception
+        fake_pydantic = types.ModuleType("pydantic")
+        fake_pydantic.BaseModel = object
+        fake_pydantic.Field = lambda *args, **kwargs: kwargs.get("default")
+
+        api_path = Path(__file__).resolve().parent.parent / "dashboard" / "api.py"
+        spec = importlib.util.spec_from_file_location("test_povo_dashboard_api", api_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"fastapi": fake_fastapi, "pydantic": fake_pydantic}):
+            spec.loader.exec_module(mod)
+
+        mod.JOB_STATE["running"] = True
+        mod.JOB_STATE["last_error"] = None
+        mod.JOB_STATE["finished_at"] = None
+        with patch.object(mod, "_get_paths", side_effect=povo.PovoAutomationError("broken_config")):
+            mod._run_job_thread("sync-queue")
+        self.assertFalse(mod.JOB_STATE["running"])
+        self.assertIn("broken_config", str(mod.JOB_STATE["last_error"]))
+        self.assertIsNotNone(mod.JOB_STATE["finished_at"])
 
     def test_reconcile_does_not_overwrite_next_apply_from_older_notice(self) -> None:
         jst = timezone(timedelta(hours=9))

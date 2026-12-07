@@ -277,8 +277,9 @@ def classify_povo_promo_result(
     if any(k in compact for k in ("プロモコードが適用されました", "適用が完了しました", "適用されました")):
         return _ret("applied", None)
 
-    if err_code == "6007" or any(k in compact for k in ("6007", "使用済み", "利用済み", "ご入力内容を確認の上", "利用できません", "正しくありません", "無効")):
-        return _ret("used_or_invalid", err_code or "6007")
+    # 明示的な使用済み/無効コード (6007) のみ最優先で確定させ、汎用文言は重複/一時エラーより後で評価する
+    if err_code == "6007":
+        return _ret("used_or_invalid", "6007")
 
     overlap_keywords = (
         "適用中",
@@ -317,6 +318,9 @@ def classify_povo_promo_result(
 
     if any(k in compact for k in ("メンテナンス", "通信エラー", "ネットワーク", "しばらくしてから", "アクセスが集中")):
         return _ret("temporary_error", err_code or "TEMPORARY")
+
+    if any(k in compact for k in ("使用済み", "利用済み", "ご入力内容を確認の上", "利用できません", "正しくありません", "無効")):
+        return _ret("used_or_invalid", err_code or "6007")
 
     if any(k in compact for k in ("完了", "データボーナス")) and "エラー" not in compact:
         return _ret("applied", None)
@@ -404,18 +408,21 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
 
 
 def infer_code_kind(code: str, context_text: str = "") -> str:
-    upper = code.upper()
-    if "30D" in upper or "30日間" in context_text:
+    upper = code.strip().upper()
+    prefix_match = re.fullmatch(r"P?UL(24H|6H|2H|3D|7D|30D)[A-Z0-9]{5,16}", upper)
+    if prefix_match:
+        return prefix_match.group(1).lower()
+    if "30日間" in context_text:
         return "30d"
-    if "7D" in upper or "7日間" in context_text:
+    if "7日間" in context_text:
         return "7d"
-    if "24H" in upper or "24時間" in context_text:
+    if "24時間" in context_text:
         return "24h"
-    if "3D" in upper or "3日間" in context_text:
+    if "3日間" in context_text:
         return "3d"
-    if "6H" in upper or "6時間" in context_text:
+    if "6時間" in context_text:
         return "6h"
-    if "2H" in upper or "2時間" in context_text:
+    if "2時間" in context_text:
         return "2h"
     return "24h"
 

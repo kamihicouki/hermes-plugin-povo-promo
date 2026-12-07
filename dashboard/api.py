@@ -73,8 +73,8 @@ def _probe_c2_target() -> str | None:
 
 
 def _run_job_thread(name: str) -> None:
-    state_path, lock_path, account_email = _get_paths()
     try:
+        state_path, lock_path, account_email = _get_paths()
         with povo.file_lock(lock_path, wait_seconds=60.0):
             if name == "sync-queue":
                 gws_res = povo.gws_sync_state_from_gmail(state_path)
