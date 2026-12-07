@@ -358,76 +358,82 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._send_json({"status": "started", "name": name})
             return
 
-        state = povo.load_state(STATE_PATH)
-        if parsed.path == "/api/codes/add":
-            code = str(body.get("code", "")).strip().upper()
-            if not povo.PROMO_CODE_FORMAT_RE.fullmatch(code):
-                self._send_json({"error": "invalid_code_format"}, HTTPStatus.BAD_REQUEST)
+        with povo.file_lock(LOCK_PATH, wait_seconds=20.0):
+            state = povo.load_state(STATE_PATH)
+            if parsed.path == "/api/codes/add":
+                code = str(body.get("code", "")).strip().upper()
+                if not povo.PROMO_CODE_FORMAT_RE.fullmatch(code):
+                    self._send_json({"error": "invalid_code_format"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    expires_on = povo.validate_expires_on(body.get("expires_on"))
+                except ValueError:
+                    self._send_json({"error": "invalid_expires_on"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if any(c.get("code") == code for c in state["codes"]):
+                    self._send_json({"error": "duplicate_code"}, HTTPStatus.CONFLICT)
+                    return
+                state["codes"].append(
+                    {
+                        "code": code,
+                        "kind": body.get("kind") or povo.infer_code_kind(code),
+                        "expires_on": expires_on,
+                        "sequence_in_email": len(state["codes"]) + 1,
+                        "source_label": "dashboard_manual",
+                        "status": "pending",
+                        "last_error_code": None,
+                        "last_error_message": None,
+                        "discovered_at": datetime.now(povo.JST).isoformat(),
+                    }
+                )
+                povo.append_event(state, "manual_add", {"masked_code": povo.mask_code(code)})
+                povo.save_state(STATE_PATH, state)
+                self._send_json({"status": "added"})
                 return
-            if any(c.get("code") == code for c in state["codes"]):
-                self._send_json({"error": "duplicate_code"}, HTTPStatus.CONFLICT)
+
+            if parsed.path == "/api/codes/status":
+                code = str(body.get("code", "")).strip().upper()
+                new_st = str(body.get("status", ""))
+                if new_st not in ("pending", "applied", "used_or_rejected", "expired"):
+                    self._send_json({"error": "invalid_status"}, HTTPStatus.BAD_REQUEST)
+                    return
+                for c in state["codes"]:
+                    if c.get("code") == code:
+                        c["status"] = new_st
+                        if new_st == "pending":
+                            c["last_error_code"] = None
+                            c["last_error_message"] = None
+                povo.save_state(STATE_PATH, state)
+                self._send_json({"status": "updated"})
                 return
-            state["codes"].append(
-                {
-                    "code": code,
-                    "kind": body.get("kind") or povo.infer_code_kind(code),
-                    "expires_on": body.get("expires_on"),
-                    "sequence_in_email": len(state["codes"]) + 1,
-                    "source_label": "dashboard_manual",
-                    "status": "pending",
-                    "last_error_code": None,
-                    "last_error_message": None,
-                    "discovered_at": datetime.now(povo.JST).isoformat(),
-                }
-            )
-            povo.append_event(state, "manual_add", {"masked_code": povo.mask_code(code)})
-            povo.save_state(STATE_PATH, state)
-            self._send_json({"status": "added"})
-            return
 
-        if parsed.path == "/api/codes/status":
-            code = str(body.get("code", "")).strip().upper()
-            new_st = str(body.get("status", ""))
-            if new_st not in ("pending", "applied", "used_or_rejected", "expired"):
-                self._send_json({"error": "invalid_status"}, HTTPStatus.BAD_REQUEST)
+            if parsed.path == "/api/codes/delete":
+                code = str(body.get("code", "")).strip().upper()
+                state["codes"] = [c for c in state["codes"] if c.get("code") != code]
+                povo.save_state(STATE_PATH, state)
+                self._send_json({"status": "deleted"})
                 return
-            for c in state["codes"]:
-                if c.get("code") == code:
-                    c["status"] = new_st
-                    if new_st == "pending":
-                        c["last_error_code"] = None
-                        c["last_error_message"] = None
-            povo.save_state(STATE_PATH, state)
-            self._send_json({"status": "updated"})
-            return
 
-        if parsed.path == "/api/codes/delete":
-            code = str(body.get("code", "")).strip().upper()
-            state["codes"] = [c for c in state["codes"] if c.get("code") != code]
-            povo.save_state(STATE_PATH, state)
-            self._send_json({"status": "deleted"})
-            return
+            if parsed.path == "/api/in_flight/clear":
+                state["in_flight"] = None
+                povo.append_event(state, "in_flight_cleared", {})
+                povo.save_state(STATE_PATH, state)
+                self._send_json({"status": "cleared"})
+                return
 
-        if parsed.path == "/api/in_flight/clear":
-            state["in_flight"] = None
-            povo.append_event(state, "in_flight_cleared", {})
-            povo.save_state(STATE_PATH, state)
-            self._send_json({"status": "cleared"})
-            return
-
-        if parsed.path == "/api/config":
-            if "post_expiry_seconds" in body:
-                state["post_expiry_seconds"] = max(1, int(body["post_expiry_seconds"]))
-            if "prewarm_seconds" in body:
-                state["prewarm_seconds"] = max(30, int(body["prewarm_seconds"]))
-            if "next_apply_at" in body:
-                val = body["next_apply_at"]
-                if val:
-                    datetime.fromisoformat(val)
-                state["next_apply_at"] = val
-            povo.save_state(STATE_PATH, state)
-            self._send_json({"status": "saved"})
-            return
+            if parsed.path == "/api/config":
+                if "post_expiry_seconds" in body:
+                    state["post_expiry_seconds"] = max(1, int(body["post_expiry_seconds"]))
+                if "prewarm_seconds" in body:
+                    state["prewarm_seconds"] = max(30, int(body["prewarm_seconds"]))
+                if "next_apply_at" in body:
+                    val = body["next_apply_at"]
+                    if val:
+                        datetime.fromisoformat(val)
+                    state["next_apply_at"] = val
+                povo.save_state(STATE_PATH, state)
+                self._send_json({"status": "saved"})
+                return
 
         self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
 

@@ -16,14 +16,14 @@ import povo_c2_auto as povo
 
 
 def _paths_from_ctx(ctx: Any) -> tuple[Path, Path, str]:
-    state_file = Path(
-        str(ctx.get_config("state_file", str(povo.DEFAULT_STATE_FILE)) or str(povo.DEFAULT_STATE_FILE))
-    ).expanduser()
-    lock_file = Path(
-        str(ctx.get_config("lock_file", str(povo.DEFAULT_LOCK_FILE)) or str(povo.DEFAULT_LOCK_FILE))
-    ).expanduser()
-    email = str(ctx.get_config("account_email", povo.DEFAULT_EMAIL) or povo.DEFAULT_EMAIL).strip()
-    return state_file, lock_file, email
+    state_raw = ctx.get_config("state_file", None)
+    lock_raw = ctx.get_config("lock_file", None)
+    email_raw = ctx.get_config("account_email", None)
+    return povo.resolve_runtime_paths(
+        state_file=state_raw if state_raw is not None and str(state_raw).strip() else None,
+        lock_file=lock_raw if lock_raw is not None and str(lock_raw).strip() else None,
+        account_email=str(email_raw).strip() if email_raw is not None and str(email_raw).strip() else None,
+    )
 
 
 def _status_payload(state_file: Path) -> dict[str, Any]:
@@ -38,6 +38,7 @@ def _status_payload(state_file: Path) -> dict[str, Any]:
 def register(ctx: Any) -> None:
     """Register povo2.0 promo tools, /povo slash command, and CLI subcommand."""
     state_file, lock_file, account_email = _paths_from_ctx(ctx)
+    povo.configure_runtime_paths(state_file=state_file, lock_file=lock_file, account_email=account_email)
 
     def tool_status(args: dict[str, Any], **_kw: Any) -> str:
         return json.dumps(_status_payload(state_file), ensure_ascii=False, indent=2)
@@ -47,7 +48,10 @@ def register(ctx: Any) -> None:
         if not povo.PROMO_CODE_FORMAT_RE.fullmatch(code):
             return json.dumps({"ok": False, "error": "invalid_code_format"}, ensure_ascii=False)
         kind = str(args.get("kind") or povo.infer_code_kind(code)).strip()
-        expires_on = str(args.get("expires_on") or "").strip() or None
+        try:
+            expires_on = povo.validate_expires_on(args.get("expires_on"))
+        except ValueError:
+            return json.dumps({"ok": False, "error": "invalid_expires_on"}, ensure_ascii=False)
         source = str(args.get("source_label") or "hermes_plugin").strip()
         with povo.file_lock(lock_file, wait_seconds=20.0):
             state = povo.load_state(state_file)

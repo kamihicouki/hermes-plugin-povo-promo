@@ -87,6 +87,98 @@ def mask_code(code: str) -> str:
     return f"{cleaned[:5]}***{cleaned[-3:]}"
 
 
+def validate_expires_on(raw: str | None) -> str | None:
+    """Validate optional YYYY-MM-DD expiry date string as an existing calendar date."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
+        raise ValueError(f"invalid_expires_on_format:{cleaned}")
+    # date.fromisoformat validates real calendar dates (rejects e.g. 2027-02-30)
+    parsed = date.fromisoformat(cleaned)
+    return parsed.isoformat()
+
+
+_RUNTIME_OVERRIDES: dict[str, str] = {}
+
+
+def configure_runtime_paths(
+    *,
+    state_file: str | Path | None = None,
+    lock_file: str | Path | None = None,
+    account_email: str | None = None,
+) -> None:
+    """Register plugin-configured runtime paths so Dashboard and tools share the same store."""
+    if state_file is not None and str(state_file).strip():
+        _RUNTIME_OVERRIDES["state_file"] = str(state_file).strip()
+    if lock_file is not None and str(lock_file).strip():
+        _RUNTIME_OVERRIDES["lock_file"] = str(lock_file).strip()
+    if account_email is not None and str(account_email).strip():
+        _RUNTIME_OVERRIDES["account_email"] = str(account_email).strip()
+
+
+def _read_hermes_plugin_config() -> dict[str, Any]:
+    cfg_path = HERMES_HOME / "config.yaml"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        if not isinstance(loaded, dict):
+            return {}
+        plugins = loaded.get("plugins") or {}
+        if not isinstance(plugins, dict):
+            return {}
+        entries = plugins.get("entries") if isinstance(plugins.get("entries"), dict) else {}
+        if isinstance(entries.get("povo-promo"), dict):
+            sub = entries["povo-promo"].get("config") or entries["povo-promo"]
+            return sub if isinstance(sub, dict) else {}
+        if isinstance(plugins.get("povo-promo"), dict):
+            sub = plugins["povo-promo"].get("config") or plugins["povo-promo"]
+            return sub if isinstance(sub, dict) else {}
+    except Exception:
+        return {}
+    return {}
+
+
+def resolve_runtime_paths(
+    *,
+    state_file: str | Path | None = None,
+    lock_file: str | Path | None = None,
+    account_email: str | None = None,
+) -> tuple[Path, Path, str]:
+    """Resolve (state_path, lock_path, account_email) consistently across plugin, Dashboard, and cron."""
+    plugin_cfg = _read_hermes_plugin_config()
+    eff_state = (
+        str(state_file).strip()
+        if state_file is not None and str(state_file).strip()
+        else _RUNTIME_OVERRIDES.get("state_file")
+        or os.environ.get("POVO_PROMO_STATE_FILE", "").strip()
+        or str(plugin_cfg.get("state_file") or "").strip()
+        or str(DEFAULT_STATE_FILE)
+    )
+    eff_lock = (
+        str(lock_file).strip()
+        if lock_file is not None and str(lock_file).strip()
+        else _RUNTIME_OVERRIDES.get("lock_file")
+        or os.environ.get("POVO_PROMO_LOCK_FILE", "").strip()
+        or str(plugin_cfg.get("lock_file") or "").strip()
+        or str(DEFAULT_LOCK_FILE)
+    )
+    eff_email = (
+        str(account_email).strip()
+        if account_email is not None and str(account_email).strip()
+        else _RUNTIME_OVERRIDES.get("account_email")
+        or os.environ.get("POVO_ACCOUNT_EMAIL", "").strip()
+        or str(plugin_cfg.get("account_email") or "").strip()
+        or DEFAULT_EMAIL
+    )
+    return Path(eff_state).expanduser(), Path(eff_lock).expanduser(), eff_email
+
+
 def extract_error_code(text: str) -> str | None:
     m = ERROR_CODE_RE.search(text)
     if m:
@@ -772,6 +864,22 @@ class C2Adb:
         return []
 
     @staticmethod
+    def bounds_rect(bounds: str) -> tuple[int, int, int, int] | None:
+        nums = [int(x) for x in re.findall(r"-?\d+", bounds)]
+        if len(nums) != 4:
+            return None
+        x1, y1, x2, y2 = nums
+        return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+    @staticmethod
+    def point_in_bounds(x: int, y: int, bounds: str, *, margin: int = 8) -> bool:
+        rect = C2Adb.bounds_rect(bounds)
+        if rect is None:
+            return False
+        x1, y1, x2, y2 = rect
+        return (x1 - margin) <= x <= (x2 + margin) and (y1 - margin) <= y <= (y2 + margin)
+
+    @staticmethod
     def center(bounds: str) -> tuple[int, int]:
         n = [int(x) for x in re.findall(r"\d+", bounds)]
         return (n[0] + n[2]) // 2, (n[1] + n[3]) // 2
@@ -977,13 +1085,15 @@ def gws_sync_state_from_gmail(
 
         extracted_entries: list[dict[str, Any]] = []
         matched_headers: list[str] = []
+        seen_mids: set[str] = set()
         for q in ("from:povo.jp プリペイドコード", "from:povo.jp プロモコード", "from:povo.jp 回分のご案内"):
             c_res = _gws_run("gmail", "search", q, "--max", "5")
             c_msgs = c_res.get("messages") if isinstance(c_res, dict) else (c_res if isinstance(c_res, list) else [])
             for m in c_msgs[:5]:
                 mid = m.get("id") if isinstance(m, dict) else None
-                if not mid:
+                if not mid or str(mid) in seen_mids:
                     continue
+                seen_mids.add(str(mid))
                 detail = _gws_run("gmail", "get", str(mid))
                 subj = str(detail.get("subject") or "")
                 body = str(detail.get("body") or detail.get("snippet") or "")
@@ -993,8 +1103,6 @@ def gws_sync_state_from_gmail(
                     matched_headers.append(subj[:160])
                 parsed_pack = parse_code_pack_text(f"{subj}\n{body}", pack_label=subj or str(mid))
                 extracted_entries.extend(parsed_pack["entries"])
-            if extracted_entries:
-                break
 
         state = load_state(state_path)
         sync_summary = reconcile_gmail_findings_into_state(
@@ -1064,8 +1172,6 @@ def inspect_c2_gmail_and_sync_state(
                 pane_lines = read_gmail_open_message_pane(adb, scroll_pages=5)
                 parsed_pack = parse_code_pack_text("\n".join(pane_lines), pack_label=header)
                 extracted_entries.extend(parsed_pack["entries"])
-            if extracted_entries:
-                break
 
         state = load_state(state_path)
         sync_summary = reconcile_gmail_findings_into_state(
@@ -1428,8 +1534,7 @@ def agentic_ui_recover_to_promo(adb: C2Adb, max_steps: int = 6) -> list[dict[str
             tx, ty = int(plan.get("x", 0)), int(plan.get("y", 0))
             blocked = any(
                 any(bad in (n["text"] + n["desc"] + n["id"]) for bad in forbidden_labels)
-                and abs(C2Adb.center(n["bounds"])[0] - tx) < 80
-                and abs(C2Adb.center(n["bounds"])[1] - ty) < 50
+                and C2Adb.point_in_bounds(tx, ty, n["bounds"])
                 for n in nodes
                 if n["bounds"] and n["bounds"] != "[0,0][0,0]"
             )
@@ -1668,21 +1773,23 @@ def apply_next_unused_code(
                 save_state(state_path, state)
                 return res
 
-            if cat == "temporary_error":
-                retry_at = (now.astimezone(JST) if now is not None else datetime.now(JST)) + timedelta(minutes=3)
+            if cat in ("temporary_error", "rate_limited"):
+                cooldown_min = 5 if cat == "rate_limited" else 3
+                retry_at = (now.astimezone(JST) if now is not None else datetime.now(JST)) + timedelta(minutes=cooldown_min)
                 target["status"] = "pending"
                 target["last_error_code"] = verdict["error_code"]
                 target["last_error_message"] = verdict["message"]
                 state["in_flight"] = None
                 if not force_now:
                     state["next_apply_at"] = retry_at.isoformat()
+                res_status = "rate_limited_retry_scheduled" if cat == "rate_limited" else "temporary_error_retry_scheduled"
                 res = {
-                    "status": "temporary_error_retry_scheduled",
+                    "status": res_status,
                     "masked_code": mask_code(code),
                     "error_code": verdict["error_code"],
                     "retry_at": state.get("next_apply_at"),
                 }
-                append_event(state, "temporary_error", res)
+                append_event(state, cat, res)
                 save_state(state_path, state)
                 return res
 
@@ -1910,6 +2017,8 @@ def check_expiring_codes(
             target = targets[idx]
             code = str(target["code"]).strip().upper()
             submit_btn = stage_promo_code_on_screen(adb, code)
+            state["in_flight"] = {"code": code, "started_at": datetime.now(JST).isoformat(), "source": "check_expiring"}
+            save_state(state_path, state)
             adb.tap_node(submit_btn, sleep_s=4.5)
             after_nodes = adb.dump_nodes()
             after_text = "\n".join(collect_texts(after_nodes, POVO_PKG, 50))
@@ -1925,6 +2034,7 @@ def check_expiring_codes(
                 adb.tap_node(ok_close, sleep_s=1.2)
 
             if cat in ("rate_limited", "temporary_error"):
+                state["in_flight"] = None
                 target["last_error_code"] = verdict["error_code"]
                 target["last_error_message"] = verdict["message"]
                 append_event(state, "check_expiring_cooldown", {
@@ -1969,6 +2079,7 @@ def check_expiring_codes(
                 continue
 
             if cat in ("used_or_invalid", "expired"):
+                state["in_flight"] = None
                 target["status"] = "expired" if cat == "expired" else "used_or_rejected"
                 target["checked_at"] = datetime.now(JST).isoformat()
                 target["last_error_code"] = verdict["error_code"]
@@ -1982,6 +2093,7 @@ def check_expiring_codes(
                     "message": verdict["message"],
                 })
             elif cat == "active_overlap":
+                state["in_flight"] = None
                 target["status"] = "pending"
                 target["checked_at"] = datetime.now(JST).isoformat()
                 target["last_error_code"] = verdict["error_code"]
@@ -1996,11 +2108,21 @@ def check_expiring_codes(
                 })
             elif cat == "applied":
                 now_dt = datetime.now(JST)
+                eff_post_sec = int(state.get("post_expiry_seconds", 1))
+                kind = str(target.get("kind") or "7d")
+                next_due = compute_next_apply_after_success(
+                    now_dt,
+                    kind,
+                    post_expiry_seconds=eff_post_sec,
+                )
+                state["in_flight"] = None
                 target["status"] = "applied"
                 target["applied_at"] = now_dt.isoformat()
                 target["last_error_code"] = None
                 target["last_error_message"] = None
                 state["last_applied_at"] = now_dt.isoformat()
+                state["active_data_ends_at"] = (next_due - timedelta(seconds=eff_post_sec)).isoformat()
+                state["next_apply_at"] = next_due.isoformat()
                 save_state(state_path, state)
                 results.append({
                     "seq": target.get("sequence_in_email"),
@@ -2008,11 +2130,13 @@ def check_expiring_codes(
                     "outcome": "applied",
                     "error_code": None,
                     "message": verdict["message"],
+                    "next_apply_at": next_due.isoformat(),
                 })
                 return {
                     "status": "stopped_on_applied",
                     "login_path": login_info["status"],
                     "expires_on": expires_on,
+                    "next_apply_at": next_due.isoformat(),
                     "results": results,
                 }
             else:
