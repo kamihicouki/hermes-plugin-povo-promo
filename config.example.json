@@ -1,0 +1,27 @@
+{
+  "version": 2,
+  "account_email": "you@example.com",
+  "device_serial": "YOUR_ANDROID_SERIAL",
+  "post_expiry_seconds": 1,
+  "prewarm_seconds": 210,
+  "active_data_ends_at": null,
+  "next_apply_at": null,
+  "last_sync_at": null,
+  "last_applied_at": null,
+  "last_event": null,
+  "in_flight": null,
+  "codes": [
+    {
+      "code": "EXAMPLECODE0001",
+      "kind": "24h",
+      "expires_on": "2027-03-31",
+      "sequence_in_email": 1,
+      "source_label": "example_mail_pack",
+      "status": "pending",
+      "last_error_code": null,
+      "last_error_message": null,
+      "discovered_at": "2026-12-01T00:00:00+09:00"
+    }
+  ],
+  "events": []
+}
