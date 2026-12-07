@@ -1,0 +1,32 @@
+manifest_version: 2
+name: povo-promo
+label: povo2.0 Promo
+version: 0.1.0
+description: Automated povo2.0 promo code queue management, +1s post-expiry application on Android via ADB Tunnel, and Gmail sync.
+author: Nishikawa Daisaku
+license: MIT
+kind: standalone
+tags:
+  - povo
+  - android
+  - adb
+  - automation
+provides_tools:
+  - povo_status
+  - povo_add_code
+  - povo_set_code_status
+  - povo_sync_gmail
+  - povo_apply_next
+config_schema:
+  state_file:
+    type: string
+    default: "~/.hermes/state/povo-promo/state.json"
+    description: "Path to the povo promo queue state JSON file (or set POVO_PROMO_STATE_FILE)."
+  lock_file:
+    type: string
+    default: "~/.hermes/state/povo-promo/povo.lock"
+    description: "Path to the lock file used to serialize ADB operations (or set POVO_PROMO_LOCK_FILE)."
+  account_email:
+    type: string
+    default: ""
+    description: "povo2.0 account email address (required for fresh login; or set POVO_ACCOUNT_EMAIL)."

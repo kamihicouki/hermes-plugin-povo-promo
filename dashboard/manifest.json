@@ -1,0 +1,13 @@
+{
+  "name": "povo-promo",
+  "label": "povo2.0 Promo",
+  "description": "Manage povo2.0 promo code queue, +1s post-expiry schedule, error code meanings, and C2 ADB execution.",
+  "icon": "Ticket",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/povo-promo",
+    "position": "end"
+  },
+  "entry": "index.js",
+  "api": "api.py"
+}
